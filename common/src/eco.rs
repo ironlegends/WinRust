@@ -1,7 +1,7 @@
 //! While the task manager's "Game" profile is on, background programs that keep a CPU busy get efficiency mode (EcoQoS +
 //! idle priority), as Windows' own efficiency mode does; the game in front never does. The profile off, or the program
 //! brought to the front, gets its old priority back. topbar runs `auto_loop` on a thread.
-use std::{collections::HashMap, path::PathBuf, thread, time::Duration};
+use std::{collections::HashMap, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, path::PathBuf, thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HANDLE},
     System::{
@@ -74,34 +74,37 @@ fn processes() -> Vec<(u32, String)> {
     v
 }
 
-fn open(pid: u32) -> Option<HANDLE> {
+fn open(pid: u32) -> Option<OwnedHandle> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, 0, pid) };
-    (!h.is_null()).then_some(h)
+    (!h.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(h) })
 }
 
-/// What we changed: pid -> (creation time, so a reused pid is left alone; the priority class it had).
-type Changed = HashMap<u32, (u64, u32)>;
+// Keep the handle we used to throttle: a later open can fail, or the PID can refer to someone else.
+fn restore((process, priority): &(OwnedHandle, u32)) {
+    let h = process.as_raw_handle();
+    throttle(h, false);
+    unsafe { SetPriorityClass(h, *priority) };
+}
 
-fn restore(pid: u32, (born, prio): (u64, u32)) {
-    if let Some(h) = open(pid) {
-        if unsafe { times(h) }.is_some_and(|t| t.0 == born) {
-            throttle(h, false);
-            unsafe { SetPriorityClass(h, prio) };
-        }
-        unsafe { CloseHandle(h) };
-    }
+type ProcessId = (u32, u64); // PID and creation time
+fn restore_missing<T>(changed: &mut HashMap<ProcessId, T>, seen: &HashMap<ProcessId, u64>, mut restore: impl FnMut(&T)) {
+    changed.retain(|id, saved| {
+        let keep = seen.contains_key(id);
+        if !keep { restore(saved); }
+        keep
+    });
 }
 
 /// Endless loop for topbar. Does nothing (one file check per tick) while the profile is off.
 /// shortcut: what was changed lives in memory only, so a topbar restart mid-game leaves those programs slow until they restart; persist it if that bites.
 pub fn auto_loop() {
-    let mut cpu: HashMap<u32, u64> = HashMap::new();
-    let mut changed = Changed::new();
+    let mut cpu = HashMap::new();
+    let mut changed = HashMap::new();
     loop {
         thread::sleep(TICK);
         if !game_on() {
-            changed.drain().for_each(|(p, c)| restore(p, c));
             cpu.clear();
+            restore_missing(&mut changed, &cpu, restore);
             continue;
         }
         let mut fg = 0u32;
@@ -109,35 +112,28 @@ pub fn auto_loop() {
         let me = std::process::id();
         let procs = processes();
         let front = procs.iter().find(|p| p.0 == fg).map(|p| p.1.clone()).unwrap_or_default();
-        // brought to the front: full speed again, for all of its processes (a browser's tabs are many)
-        for (pid, name) in &procs {
-            if *name == front {
-                if let Some(c) = changed.remove(pid) {
-                    restore(*pid, c);
-                }
-            }
-        }
         let mut seen = HashMap::new();
         for (pid, name) in procs {
             if pid <= 4 || pid == me || pid == fg || exempt(&name, &front) {
                 continue;
             }
-            let Some(h) = open(pid) else { continue }; // protected, or another user's
+            let Some(process) = open(pid) else { continue }; // protected, or another user's
+            let h = process.as_raw_handle();
             if let Some((born, total)) = unsafe { times(h) } {
-                seen.insert(pid, total);
-                let was = cpu.get(&pid).copied();
-                if !changed.contains_key(&pid) && was.is_some_and(|w| hog(total.saturating_sub(w))) {
+                let id = (pid, born);
+                seen.insert(id, total);
+                let was = cpu.get(&id).copied();
+                if !changed.contains_key(&id) && was.is_some_and(|w| hog(total.saturating_sub(w))) {
                     let prio = unsafe { GetPriorityClass(h) };
                     if prio != 0 && prio != REALTIME_PRIORITY_CLASS {
                         throttle(h, true);
                         unsafe { SetPriorityClass(h, IDLE_PRIORITY_CLASS) };
-                        changed.insert(pid, (born, prio));
+                        changed.insert(id, (process, prio));
                     }
                 }
             }
-            unsafe { CloseHandle(h) };
         }
-        changed.retain(|p, _| seen.contains_key(p)); // exited
+        restore_missing(&mut changed, &seen, restore);
         cpu = seen;
     }
 }
@@ -156,12 +152,22 @@ mod tests {
     }
 
     #[test]
+    fn restores_only_processes_no_longer_seen() {
+        let mut changed = HashMap::from([((30, 5), "still busy"), ((40, 6), "now exempt"), ((50, 7), "old PID")]);
+        let seen = HashMap::from([((30, 5), 90), ((50, 8), 20)]);
+        let mut restored = vec![];
+        restore_missing(&mut changed, &seen, |saved| restored.push(*saved));
+        restored.sort_unstable();
+        assert_eq!(restored, ["now exempt", "old PID"]);
+        assert_eq!(changed, HashMap::from([((30, 5), "still busy")]));
+    }
+
+    #[test]
     fn sees_this_process() {
         let me = std::process::id();
         assert!(processes().iter().any(|p| p.0 == me));
         let h = open(me).unwrap();
-        let (born, _) = unsafe { times(h) }.unwrap();
+        let (born, _) = unsafe { times(h.as_raw_handle()) }.unwrap();
         assert!(born > 0);
-        unsafe { CloseHandle(h) };
     }
 }
