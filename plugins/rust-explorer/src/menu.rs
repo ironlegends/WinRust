@@ -1,7 +1,7 @@
 //! WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it
 //! without replacing Shell command IDs or taking over extension-owned items and submenus.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::ui::{fill, font, pal, sc, text, ui_face};
+use crate::ui::{fill, pal, text, ui_face};
 use std::{cell::{Cell, RefCell}, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
 
@@ -27,6 +27,18 @@ struct Entry {
 thread_local! {
     static ITEMS: RefCell<Vec<Box<Entry>>> = const { RefCell::new(Vec::new()) }; // alive until the menu is destroyed
     static SHELL_ROOT: Cell<HMENU> = const { Cell::new(ptr::null_mut()) };
+    static POPUP_SCALE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+fn sc(v: i32) -> i32 { (v as f32 * POPUP_SCALE.get().unwrap_or_else(crate::ui::scale)).round() as i32 }
+fn font(px: i32, weight: i32, face: &str) -> isize { crate::ui::font_px(sc(px), weight, face) }
+
+// TrackPopupMenu pumps unrelated window messages too: change only the popup's metrics.
+fn with_popup_scale<T>(scale: Option<f32>, track: impl FnOnce() -> T) -> T {
+    let previous = POPUP_SCALE.replace(scale);
+    let result = track();
+    POPUP_SCALE.set(previous);
+    result
 }
 
 unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU) {
@@ -99,7 +111,12 @@ pub unsafe fn track_at(h: HWND, m: HMENU, at: Option<POINT>) -> i32 {
         GetCursorPos(&mut pt);
         pt
     });
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null());
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let (mut dx, mut dy) = (0, 0);
+    let scale = (!mon.is_null() && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx != 0)
+        .then_some(dx as f32 / 96.0);
+    let id = with_popup_scale(scale, || TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null()));
     DestroyMenu(m);
     DeleteObject(bg as _);
     ITEMS.with_borrow_mut(|v| v.clear());
@@ -416,6 +433,30 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_popup_measures_rows_at_its_own_scale() {
+        unsafe {
+            crate::ui::set_dpi(192);
+            let menu = CreatePopupMenu();
+            item(menu, 1, "", "Refresh", false);
+            let measure = || {
+                let mut row = MEASUREITEMSTRUCT { CtlType: ODT_MENU, itemData: ITEMS.with_borrow(|v| &*v[0] as *const Entry as usize), ..Default::default() };
+                assert!(message(ptr::null_mut(), WM_MEASUREITEM, &mut row as *mut _ as LPARAM));
+                (row.itemWidth, row.itemHeight)
+            };
+            let owner = measure();
+            let secondary = with_popup_scale(Some(1.0), || {
+                assert_eq!(crate::ui::sc(34), 68);
+                measure()
+            });
+            assert_eq!((owner.1, secondary.1), (68, 34));
+            assert_eq!(measure(), owner);
+            assert!(owner.0 - 152 > secondary.0 - 76); // measured label, excluding row padding
+            DestroyMenu(menu);
+            ITEMS.with_borrow_mut(Vec::clear);
+        }
+    }
 
     #[test]
     fn owner_drawn_rows_also_expose_native_menu_text() {
