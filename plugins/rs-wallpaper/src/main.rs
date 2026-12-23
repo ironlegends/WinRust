@@ -10,7 +10,7 @@ use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, RECT},
     Graphics::{Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Gdi::*},
     System::{LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}},
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState}, WindowsAndMessaging::*},
 };
 use winrust_common::live_wallpaper::{self, Display, Live, displays, fill_crop};
 
@@ -106,8 +106,8 @@ fn covering() -> Vec<(i32, i32, i32, i32)> {
     v
 }
 
-fn covers(w: (i32, i32, i32, i32), d: (i32, i32, i32, i32)) -> bool {
-    w.0 <= d.0 && w.1 <= d.1 && w.2 >= d.2 && w.3 >= d.3
+fn should_pause(state: Option<i32>, windows: &[(i32, i32, i32, i32)], d: (i32, i32, i32, i32)) -> bool {
+    state == Some(QUNS_RUNNING_D3D_FULL_SCREEN) || windows.iter().any(|w| w.0 <= d.0 && w.1 <= d.1 && w.2 >= d.2 && w.3 >= d.3)
 }
 
 struct Surface {
@@ -262,9 +262,11 @@ fn main() -> windows_core::Result<()> {
                         apply_all(&surfaces, &live);
                     }
                     let front = covering();
-                    let game = winrust_common::eco::game_on();
+                    // The task manager’s Game profile is a preference, not a running game.
+                    let mut state = 0;
+                    let game = (live.pause && SHQueryUserNotificationState(&mut state) == 0).then_some(state);
                     for s in &surfaces {
-                        s.pause(live.pause && (game || front.iter().any(|&w| covers(w, s.display.rect))));
+                        s.pause(live.pause && should_pause(game, &front, s.display.rect));
                     }
                 }
                 WM_LOADED if m.hwnd.is_null() => apply_all(&surfaces, &live),
@@ -283,11 +285,14 @@ fn main() -> windows_core::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_a_window_over_the_whole_display_pauses_it() {
+    fn pauses_for_an_exclusive_game_or_a_window_covering_this_display() {
+        use super::should_pause;
+        use windows_sys::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_RUNNING_D3D_FULL_SCREEN};
         let screen = (0, 0, 1920, 1080);
-        assert!(super::covers((0, 0, 1920, 1080), screen));
-        assert!(super::covers((-8, -8, 1928, 1088), screen));
-        assert!(!super::covers((0, 0, 1920, 1032), screen)); // short of the screen: maximized windows count by their screen (see covering)
-        assert!(!super::covers((1920, 0, 3840, 1080), screen));
+        assert!(!should_pause(Some(QUNS_ACCEPTS_NOTIFICATIONS), &[], screen));
+        assert!(should_pause(Some(QUNS_RUNNING_D3D_FULL_SCREEN), &[], screen));
+        assert!(should_pause(None, &[screen], screen));
+        assert!(should_pause(None, &[(-8, -8, 1928, 1088)], screen));
+        assert!(!should_pause(None, &[(0, 0, 1920, 1032), (1920, 0, 3840, 1080)], screen));
     }
 }
