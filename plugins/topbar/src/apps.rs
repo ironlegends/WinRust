@@ -72,6 +72,8 @@ pub(super) unsafe fn hidden_window_of(exe: &str) -> Option<HWND> {
     unsafe extern "system" fn find(h: HWND, lp: LPARAM) -> i32 {
         let f = &mut *(lp as *mut Find<'_>);
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+        let caption_menu = WS_CAPTION | WS_SYSMENU;
         let mut cloaked = 0u32;
         DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
         let skipped = SKIP.with_borrow(|s| s.contains(&h));
@@ -81,7 +83,7 @@ pub(super) unsafe fn hidden_window_of(exe: &str) -> Option<HWND> {
             && !skipped
             && app_style(ex)
             // A title alone would also select a toolkit's hidden tray-message window.
-            && winrust_common::window_list::listed(false, ex, GetWindowLongW(h, GWL_STYLE) as u32)
+            && winrust_common::window_list::listed(style & caption_menu == caption_menu && GetWindowTextLengthW(h) > 0, ex, style)
             && exe_of(h) == f.exe
         {
             let mut client: RECT = zeroed();
@@ -871,7 +873,7 @@ mod tests {
             let helper = create(0, WS_POPUP, 100, null_mut());
             let collapsed = create(WS_EX_APPWINDOW, WS_POPUP, 0, null_mut());
             assert_eq!(hidden_window_of(EXE), None);
-            let main = create(0, WS_OVERLAPPEDWINDOW, 140, null_mut());
+            let main = create(0, WS_CAPTION | WS_SYSMENU, 140, null_mut());
             let owned = create(0, WS_OVERLAPPEDWINDOW, 140, main);
             let tool = create(WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, 140, null_mut());
             assert_eq!(hidden_window_of(EXE), Some(main));
