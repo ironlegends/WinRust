@@ -65,16 +65,12 @@ pub(super) unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
 /// Shared with `winrust_common::desktop` (Win+D) so taskbar, Alt+Tab, and Show Desktop apply one rule.
 pub(super) use winrust_common::window_list::app_style;
 
-/// A hidden top-level window of `exe` that can stand for the app. `collect` only lists visible windows, so a pinned
-/// app hidden to the tray (or hidden by ShowWindow) looks "not running"; a click would launch a second instance,
-/// which a single-instance app forwards to the hidden one and exits, and nothing appears.
+/// Restore a single hidden app window; when several could be the main one, let the shortcut activate the app.
 pub(super) unsafe fn hidden_window_of(exe: &str) -> Option<HWND> {
-    struct Find { exe: String, found: Option<HWND> }
+    if exe.is_empty() { return None; }
+    struct Find<'a> { exe: &'a str, found: Option<HWND> }
     unsafe extern "system" fn find(h: HWND, lp: LPARAM) -> i32 {
-        let f = &mut *(lp as *mut Find);
-        if f.found.is_some() {
-            return 0;
-        }
+        let f = &mut *(lp as *mut Find<'_>);
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         let mut cloaked = 0u32;
         DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
@@ -84,17 +80,21 @@ pub(super) unsafe fn hidden_window_of(exe: &str) -> Option<HWND> {
             && cloaked == 0
             && !skipped
             && app_style(ex)
-            && (GetWindowTextLengthW(h) > 0 || ex & WS_EX_APPWINDOW != 0)
+            // A title alone would also select a toolkit's hidden tray-message window.
+            && winrust_common::window_list::listed(false, ex, GetWindowLongW(h, GWL_STYLE) as u32)
             && exe_of(h) == f.exe
         {
-            f.found = Some(h);
-            return 0;
+            let mut client: RECT = zeroed();
+            if (IsIconic(h) != 0 || (GetClientRect(h, &mut client) != 0 && client.right > 0 && client.bottom > 0))
+                && f.found.replace(h).is_some()
+            {
+                return 0;
+            }
         }
         1
     }
-    let mut f = Find { exe: exe.to_string(), found: None };
-    EnumWindows(Some(find), &mut f as *mut _ as LPARAM);
-    f.found
+    let mut f = Find { exe, found: None };
+    if EnumWindows(Some(find), &mut f as *mut _ as LPARAM) == 0 { None } else { f.found }
 }
 
 /// "%windir%\explorer.exe" -> "C:\Windows\explorer.exe" (unknown variables stay as they are).
@@ -856,6 +856,33 @@ pub(super) unsafe fn win_aumid(h: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_pin_restores_one_app_window_but_never_guesses_between_two() {
+        unsafe {
+            const EXE: &str = "hidden-pin-fixture.exe";
+            let create = |ex, style, height, owner| {
+                let w = CreateWindowExW(ex, wide("STATIC").as_ptr(), wide("Fixture").as_ptr(), style,
+                    0, 0, 200, height, owner, null_mut(), GetModuleHandleW(null()), null());
+                assert!(!w.is_null());
+                EXE_CACHE.with_borrow_mut(|c| c.insert(w as usize, (tray::window_pid(w), EXE.into())));
+                w
+            };
+            let helper = create(0, WS_POPUP, 100, null_mut());
+            let collapsed = create(WS_EX_APPWINDOW, WS_POPUP, 0, null_mut());
+            assert_eq!(hidden_window_of(EXE), None);
+            let main = create(0, WS_OVERLAPPEDWINDOW, 140, null_mut());
+            let owned = create(0, WS_OVERLAPPEDWINDOW, 140, main);
+            let tool = create(WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, 140, null_mut());
+            assert_eq!(hidden_window_of(EXE), Some(main));
+            let viewer = create(0, WS_OVERLAPPEDWINDOW, 140, null_mut());
+            assert_eq!(hidden_window_of(EXE), None);
+            for h in [viewer, tool, owned, main, collapsed, helper] {
+                EXE_CACHE.with_borrow_mut(|c| c.remove(&(h as usize)));
+                DestroyWindow(h);
+            }
+        }
+    }
 
     /// A web app installed from a browser runs in the browser's exe but names the app: its button must not take the
     /// browser's icon (#684).
